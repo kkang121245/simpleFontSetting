@@ -1,7 +1,7 @@
 {
   "id": "simpleFontSetting",
   "name": "Simple Font Setting",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "커스텀 폰트 파일을 업로드하고 설정하는 플러그인",
   "author": "",
   "isDesktopOnly": false
