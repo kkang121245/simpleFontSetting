@@ -5,8 +5,7 @@ const DEFAULT_SETTINGS = {
   textFont: '',
   interfaceFont: '',
   monospaceFont: '',
-  chatBubbleFont: '',
-  forceMode: false
+  chatBubbleFont: ''
 };
 
 const FONT_DIR = '.obsidian/fonts/uploaded';
@@ -161,7 +160,6 @@ async function inflateRawDeflate(compressedUint8) {
 module.exports = class CustomFontUploaderPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
-    await this.ensureFontDir();
     this.addSettingTab(new FontSettingTab(this.app, this));
 
     this._resourcePathCache = new Map();
@@ -169,17 +167,18 @@ module.exports = class CustomFontUploaderPlugin extends Plugin {
 
     this.applyFonts();
 
+    this.ensureFontDir();
+
     this.registerEvent(this.app.workspace.on('css-change', () => this._scheduleApplyFonts()));
 
-    this.app.workspace.onLayoutReady(() => this.applyFonts());
+    this.app.workspace.onLayoutReady(() => this._scheduleApplyFonts());
 
-    this.registerInterval(
-      window.setTimeout(() => this.applyFonts(), 1500)
-    );
+    this._bootTimeoutId = window.setTimeout(() => this._scheduleApplyFonts(), 1500);
   }
 
   onunload() {
     if (this._scheduleApplyFonts) this._scheduleApplyFonts.cancel();
+    if (this._bootTimeoutId) window.clearTimeout(this._bootTimeoutId);
     this.removeStyle();
   }
 
@@ -199,23 +198,62 @@ module.exports = class CustomFontUploaderPlugin extends Plugin {
     }
   }
 
-  async addFontBuffer(originalName, arrayBuffer) {
+  async findAvailablePath(safeName, ext) {
     const adapter = this.app.vault.adapter;
+    let path = `${FONT_DIR}/${safeName}${ext}`;
+    let counter = 1;
+    while (await adapter.exists(path)) {
+      path = `${FONT_DIR}/${safeName}_${counter}${ext}`;
+      counter++;
+    }
+    return path;
+  }
 
-    const displayName = originalName.replace(/\.(ttf|otf|woff2?|TTF|OTF|WOFF2?)$/i, '');
+  async addFontBuffer(originalName, arrayBuffer, options = {}) {
+    const adapter = this.app.vault.adapter;
+    await this.ensureFontDir();
 
-    const safeName = originalName.replace(/[\\/:*?"<>|]/g, '_');
-    const path = `${FONT_DIR}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`;
+    const displayNameBase = originalName.replace(/\.(ttf|otf|woff2?|TTF|OTF|WOFF2?)$/i, '');
+    const extMatch = originalName.match(/\.[^./]+$/);
+    const ext = extMatch ? extMatch[0] : '';
+    const safeName = displayNameBase.replace(/[\\/:*?"<>|]/g, '_');
+    const targetPath = `${FONT_DIR}/${safeName}${ext}`;
+
+    let path = targetPath;
+    const collision = await adapter.exists(targetPath);
+
+    if (collision) {
+      const mode = options.resolveConflict ? await options.resolveConflict(originalName) : 'suffix';
+      if (mode === 'cancel') return null;
+      if (mode === 'suffix') {
+        path = await this.findAvailablePath(safeName, ext);
+      }
+    }
+
     await adapter.writeBinary(path, arrayBuffer);
+    if (this._resourcePathCache) this._resourcePathCache.delete(path);
+
+    const existingEntry = this.settings.fonts.find((f) => f.path === path);
+    if (existingEntry) {
+      await this.saveSettings();
+      this.applyFonts();
+      return existingEntry.name;
+    }
+
+    let displayName = displayNameBase;
+    let i = 1;
+    while (this.settings.fonts.some((f) => f.name === displayName)) {
+      displayName = `${displayNameBase} (${i++})`;
+    }
 
     this.settings.fonts.push({ name: displayName, path });
     await this.saveSettings();
     return displayName;
   }
 
-  async addFontFile(file) {
+  async addFontFile(file, options = {}) {
     const arrayBuffer = await file.arrayBuffer();
-    return this.addFontBuffer(file.name, arrayBuffer);
+    return this.addFontBuffer(file.name, arrayBuffer, options);
   }
 
   async addFontsFromApk(file) {
@@ -229,12 +267,15 @@ module.exports = class CustomFontUploaderPlugin extends Plugin {
     return addedNames;
   }
 
-  async removeFont(fontEntry) {
-    const adapter = this.app.vault.adapter;
-    try {
-      await adapter.remove(fontEntry.path);
-    } catch (e) {
+  async removeFont(fontEntry, deleteFile = true) {
+    if (deleteFile) {
+      const adapter = this.app.vault.adapter;
+      try {
+        await adapter.remove(fontEntry.path);
+      } catch (e) {
+      }
     }
+    if (this._resourcePathCache) this._resourcePathCache.delete(fontEntry.path);
     this.settings.fonts = this.settings.fonts.filter((f) => f.path !== fontEntry.path);
     if (this.settings.textFont === fontEntry.name) this.settings.textFont = '';
     if (this.settings.interfaceFont === fontEntry.name) this.settings.interfaceFont = '';
@@ -254,7 +295,36 @@ module.exports = class CustomFontUploaderPlugin extends Plugin {
     }
 
     const oldName = fontEntry.name;
+    const oldPath = fontEntry.path;
+    let newPath = oldPath;
+
+    const adapter = this.app.vault.adapter;
+    const extMatch = oldPath.match(/\.[^./]+$/);
+    const ext = extMatch ? extMatch[0] : '';
+    const safeName = trimmed.replace(/[\\/:*?"<>|]/g, '_');
+
+    let candidatePath = `${FONT_DIR}/${safeName}${ext}`;
+    if (candidatePath !== oldPath) {
+      let counter = 1;
+      while (await adapter.exists(candidatePath)) {
+        candidatePath = `${FONT_DIR}/${safeName}_${counter}${ext}`;
+        counter++;
+      }
+      try {
+        await adapter.rename(oldPath, candidatePath);
+        newPath = candidatePath;
+      } catch (e) {
+        console.error(e);
+        new Notice('파일명 변경에 실패해 목록 이름만 변경합니다.');
+      }
+    }
+
     fontEntry.name = trimmed;
+    fontEntry.path = newPath;
+
+    if (newPath !== oldPath && this._resourcePathCache) {
+      this._resourcePathCache.delete(oldPath);
+    }
 
     if (this.settings.textFont === oldName) this.settings.textFont = trimmed;
     if (this.settings.interfaceFont === oldName) this.settings.interfaceFont = trimmed;
@@ -264,6 +334,35 @@ module.exports = class CustomFontUploaderPlugin extends Plugin {
     await this.saveSettings();
     this.applyFonts();
     return true;
+  }
+
+  async listUnregisteredFonts() {
+    const adapter = this.app.vault.adapter;
+    let listing;
+    try {
+      listing = await adapter.list(FONT_DIR);
+    } catch (e) {
+      return [];
+    }
+    const registeredPaths = new Set(this.settings.fonts.map((f) => f.path));
+    return (listing.files || [])
+      .filter((p) => /\.(ttf|otf|woff2?)$/i.test(p) && !registeredPaths.has(p))
+      .sort();
+  }
+
+  async registerExistingFont(path) {
+    const base = path.split('/').pop();
+    const baseName = base.replace(/\.(ttf|otf|woff2?)$/i, '');
+
+    let finalName = baseName;
+    let i = 1;
+    while (this.settings.fonts.some((f) => f.name === finalName)) {
+      finalName = `${baseName} (${i++})`;
+    }
+
+    this.settings.fonts.push({ name: finalName, path });
+    await this.saveSettings();
+    return finalName;
   }
 
   removeStyle() {
@@ -306,35 +405,33 @@ module.exports = class CustomFontUploaderPlugin extends Plugin {
     this._applyCssVar('--font-interface-override', this.settings.interfaceFont ? `"${this.settings.interfaceFont}"` : null);
     this._applyCssVar('--font-monospace-override', this.settings.monospaceFont ? `"${this.settings.monospaceFont}"` : null);
 
-    if (this.settings.forceMode) {
-      let forceCss = '';
+    let forceCss = '';
 
-      const themeVarOverrides = [];
-      if (this.settings.interfaceFont) {
-        themeVarOverrides.push(`--font-interface-theme: "${this.settings.interfaceFont}" !important;`);
-      }
-      if (this.settings.textFont) {
-        themeVarOverrides.push(`--font-text-theme: "${this.settings.textFont}" !important;`);
-      }
-      if (this.settings.monospaceFont) {
-        themeVarOverrides.push(`--font-monospace-theme: "${this.settings.monospaceFont}" !important;`);
-      }
-      if (themeVarOverrides.length > 0) {
-        forceCss += `body {\n  ${themeVarOverrides.join('\n  ')}\n}\n`;
-      }
-
-      if (this.settings.interfaceFont) {
-        forceCss += `${INTERFACE_SELECTORS} { font-family: "${this.settings.interfaceFont}" !important; }\n`;
-      }
-      if (this.settings.textFont) {
-        forceCss += `${TEXT_SELECTORS} { font-family: "${this.settings.textFont}" !important; }\n`;
-      }
-      if (this.settings.monospaceFont) {
-        forceCss += `${MONOSPACE_SELECTORS} { font-family: "${this.settings.monospaceFont}" !important; }\n`;
-      }
-
-      css += forceCss;
+    const themeVarOverrides = [];
+    if (this.settings.interfaceFont) {
+      themeVarOverrides.push(`--font-interface-theme: "${this.settings.interfaceFont}" !important;`);
     }
+    if (this.settings.textFont) {
+      themeVarOverrides.push(`--font-text-theme: "${this.settings.textFont}" !important;`);
+    }
+    if (this.settings.monospaceFont) {
+      themeVarOverrides.push(`--font-monospace-theme: "${this.settings.monospaceFont}" !important;`);
+    }
+    if (themeVarOverrides.length > 0) {
+      forceCss += `body {\n  ${themeVarOverrides.join('\n  ')}\n}\n`;
+    }
+
+    if (this.settings.interfaceFont) {
+      forceCss += `${INTERFACE_SELECTORS} { font-family: "${this.settings.interfaceFont}" !important; }\n`;
+    }
+    if (this.settings.textFont) {
+      forceCss += `${TEXT_SELECTORS} { font-family: "${this.settings.textFont}" !important; }\n`;
+    }
+    if (this.settings.monospaceFont) {
+      forceCss += `${MONOSPACE_SELECTORS} { font-family: "${this.settings.monospaceFont}" !important; }\n`;
+    }
+
+    css += forceCss;
     
     if (style.textContent !== css) {
       style.textContent = css;
@@ -403,6 +500,152 @@ class RenameFontModal extends Modal {
   }
 }
 
+class FontConflictModal extends Modal {
+  constructor(app, fileName, resolve) {
+    super(app);
+    this.fileName = fileName;
+    this.resolve = resolve;
+    this._resolved = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: '동일한 이름의 파일이 있습니다' });
+    contentEl.createEl('p', {
+      text: `업로드 폴더에 "${this.fileName}"와(과) 이름이 같은 파일이 이미 있습니다. 어떻게 할까요?`
+    });
+
+    new Setting(contentEl)
+      .addButton((btn) => {
+        btn.setButtonText('취소').onClick(() => this._finish('cancel'));
+      })
+      .addButton((btn) => {
+        btn.setButtonText('새로 등록').onClick(() => this._finish('suffix'));
+      })
+      .addButton((btn) => {
+        btn
+          .setButtonText('덮어쓰기')
+          .setWarning()
+          .onClick(() => this._finish('overwrite'));
+      });
+    contentEl.createEl('p', {
+      text: '새로 등록을 선택하면 파일명 뒤에 숫자가 붙어 별도 폰트로 추가됩니다.',
+      cls: 'setting-item-description'
+    });
+  }
+
+  _finish(mode) {
+    this._resolved = true;
+    this.resolve(mode);
+    this.close();
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    if (!this._resolved) {
+      this._resolved = true;
+      this.resolve('cancel');
+    }
+  }
+}
+
+class ConfirmDeleteFontModal extends Modal {
+  constructor(app, fontName, onConfirm) {
+    super(app);
+    this.fontName = fontName;
+    this.onConfirm = onConfirm;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: '폰트 삭제' });
+    contentEl.createEl('p', {
+      text: `"${this.fontName}" 폰트를 삭제할 방식을 선택하세요.`
+    });
+
+    new Setting(contentEl)
+      .addButton((btn) => {
+        btn.setButtonText('취소').onClick(() => this.close());
+      })
+      .addButton((btn) => {
+        btn.setButtonText('목록만 삭제').onClick(() => {
+          this.onConfirm(false);
+          this.close();
+        });
+      })
+      .addButton((btn) => {
+        btn
+          .setButtonText('파일도 삭제')
+          .setWarning()
+          .onClick(() => {
+            this.onConfirm(true);
+            this.close();
+          });
+      });
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class LoadExistingFontsModal extends Modal {
+  constructor(app, plugin, onRegistered) {
+    super(app);
+    this.plugin = plugin;
+    this.onRegistered = onRegistered;
+  }
+
+  async onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: '폰트 목록' });
+    this.listEl = contentEl.createDiv();
+    await this.refreshList();
+  }
+
+  async refreshList() {
+    const { listEl } = this;
+    listEl.empty();
+    const status = listEl.createEl('p', { text: '불러오는 중...' });
+
+    let files;
+    try {
+      files = await this.plugin.listUnregisteredFonts();
+    } catch (e) {
+      status.setText(`목록을 불러오지 못했습니다: ${e.message}`);
+      return;
+    }
+
+    status.remove();
+
+    if (files.length === 0) {
+      listEl.createEl('p', { text: '미등록된 폰트가 없거나, 폴더에 파일이 존재하지 않습니다.' });
+      return;
+    }
+
+    for (const path of files) {
+      const fileName = path.split('/').pop();
+      new Setting(listEl).setName(fileName).addButton((btn) => {
+        btn
+          .setButtonText('추가')
+          .setCta()
+          .onClick(async () => {
+            btn.setDisabled(true);
+            const name = await this.plugin.registerExistingFont(path);
+            this.plugin.applyFonts();
+            new Notice(`폰트 추가됨: ${name}`);
+            if (this.onRegistered) this.onRegistered();
+            await this.refreshList();
+          });
+      });
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 class FontSettingTab extends PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -416,7 +659,7 @@ class FontSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('폰트 파일 업로드')
-      .setDesc('.ttf, .otf, .woff, .woff2 파일을 선택하면 볼트에 저장되고 아래 목록에 추가됩니다. .apk 파일을 선택하면 안에 들어있는 .ttf/.otf를 자동으로 찾아 등록합니다.')
+      .setDesc('.ttf, .otf, .woff, .woff2, .apk 형식의 파일을 불러올 수 있습니다. .apk파일은 내부의 ttf/otf파일을 추출한 후 등록됩니다.')
       .addButton((btn) => {
         btn.setButtonText('파일 선택').onClick(() => {
           const input = document.createElement('input');
@@ -440,8 +683,17 @@ class FontSettingTab extends PluginSettingTab {
                 new Notice(`APK 처리 중 오류: ${err.message}`);
               }
             } else {
-              const name = await this.plugin.addFontFile(file);
-              new Notice(`폰트 추가됨: ${name}`);
+              const name = await this.plugin.addFontFile(file, {
+                resolveConflict: (originalName) =>
+                  new Promise((resolve) => {
+                    new FontConflictModal(this.app, originalName, resolve).open();
+                  })
+              });
+              if (name) {
+                new Notice(`폰트 추가됨: ${name}`);
+              } else {
+                new Notice('업로드가 취소되었습니다.');
+              }
             }
 
             this.plugin.applyFonts();
@@ -450,6 +702,36 @@ class FontSettingTab extends PluginSettingTab {
           input.click();
         });
       });
+
+    new Setting(containerEl)
+      .setName('폰트 불러오기')
+      .setDesc('미등록 상태의 폰트를 조회하고 재등록합니다.')
+      .addButton((btn) => {
+        btn.setButtonText('폴더에서 불러오기').onClick(() => {
+          new LoadExistingFontsModal(this.app, this.plugin, () => this.display()).open();
+        });
+      });
+
+    containerEl.createEl('h3', { text: '적용할 폰트 선택' });
+
+    const fontNames = this.plugin.settings.fonts.map((f) => f.name);
+    const buildDropdown = (settingKey, label, emptyLabel = '(기본값 사용)') => {
+      new Setting(containerEl).setName(label).addDropdown((drop) => {
+        drop.addOption('', emptyLabel);
+        fontNames.forEach((n) => drop.addOption(n, n));
+        drop.setValue(this.plugin.settings[settingKey] || '');
+        drop.onChange(async (value) => {
+          this.plugin.settings[settingKey] = value;
+          await this.plugin.saveSettings();
+          this.plugin.applyFonts();
+        });
+      });
+    };
+
+    buildDropdown('interfaceFont', '인터페이스 폰트');
+    buildDropdown('textFont', '텍스트 폰트');
+    buildDropdown('monospaceFont', '모노스페이스 폰트');
+    buildDropdown('chatBubbleFont', '채팅 버블 폰트', '(텍스트 폰트 기본값)');
 
     containerEl.createEl('h3', { text: '업로드된 폰트' });
 
@@ -477,46 +759,16 @@ class FontSettingTab extends PluginSettingTab {
           btn
             .setButtonText('삭제')
             .setWarning()
-            .onClick(async () => {
-              await this.plugin.removeFont(font);
-              this.display();
+            .onClick(() => {
+              new ConfirmDeleteFontModal(this.app, font.name, async (deleteFile) => {
+                await this.plugin.removeFont(font, deleteFile);
+                this.display();
+              }).open();
             });
         });
       setting.nameEl.className += 'sfs-list-name';
       setting.nameEl.style.fontFamily = `"${font.name}"`;
       setting.nameEl.style.fontSize = 'calc(var(--font-text-size) - 2px)';
     }
-
-    containerEl.createEl('h3', { text: '적용할 폰트 선택' });
-
-    const fontNames = this.plugin.settings.fonts.map((f) => f.name);
-    const buildDropdown = (settingKey, label, emptyLabel = '(기본값 사용)') => {
-      new Setting(containerEl).setName(label).addDropdown((drop) => {
-        drop.addOption('', emptyLabel);
-        fontNames.forEach((n) => drop.addOption(n, n));
-        drop.setValue(this.plugin.settings[settingKey] || '');
-        drop.onChange(async (value) => {
-          this.plugin.settings[settingKey] = value;
-          await this.plugin.saveSettings();
-          this.plugin.applyFonts();
-        });
-      });
-    };
-
-    buildDropdown('interfaceFont', '인터페이스 폰트');
-    buildDropdown('textFont', '텍스트 폰트');
-    buildDropdown('monospaceFont', '모노스페이스 폰트');
-    buildDropdown('chatBubbleFont', '채팅 버블 폰트', '(텍스트 폰트 기본값)');
-
-    new Setting(containerEl)
-      .setName('강제 적용')
-      .setDesc('이 플러그인에서 지정한 폰트를 강제로 덮어씌웁니다. 커스텀 테마의 폰트 설정때문에 적용되지 않을 경우에만 이 설정을 켜세요.')
-      .addToggle((toggle) => {
-        toggle.setValue(this.plugin.settings.forceMode).onChange(async (value) => {
-          this.plugin.settings.forceMode = value;
-          await this.plugin.saveSettings();
-          this.plugin.applyFonts();
-        });
-      });
   }
 }
